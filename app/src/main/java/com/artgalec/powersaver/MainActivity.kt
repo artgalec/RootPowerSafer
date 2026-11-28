@@ -2,10 +2,12 @@ package com.artgalec.powersaver
 
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ApplicationInfo
 import android.graphics.Color
 import android.graphics.drawable.Drawable
 import android.net.Uri
+import android.os.BatteryManager
 import android.os.Bundle
 import android.provider.Settings
 import android.text.Editable
@@ -44,11 +46,14 @@ data class AppItem(
 class MainActivity : AppCompatActivity() {
 
     private lateinit var tvStatsTitle: TextView
-    private lateinit var tvStatsSub: TextView
+    private lateinit var tvBatteryInfo: TextView
     private lateinit var btnRestrictAll: MaterialButton
     private lateinit var btnRestoreAll: MaterialButton
     private lateinit var btnRefresh: MaterialButton
     private lateinit var btnSettings: MaterialButton
+    private lateinit var btnDeepDoze: MaterialButton
+    private lateinit var btnSystemSaver: MaterialButton
+    private lateinit var btnTrimMemory: MaterialButton
     private lateinit var etSearch: TextInputEditText
     private lateinit var tabFilter: TabLayout
     private lateinit var rvApps: RecyclerView
@@ -57,11 +62,10 @@ class MainActivity : AppCompatActivity() {
     private val filteredApps = mutableListOf<AppItem>()
     private lateinit var adapter: AppsAdapter
 
-    private var currentTab = 0 // 0 = Все, 1 = Ограниченные, 2 = Неограниченные
+    private var currentTab = 0
     private var searchQuery = ""
     private var hasRoot = false
 
-    // Защищённые системно-важные пакеты (исключены из кнопки "Ограничить все")
     private val protectedPackages = setOf(
         "com.topjohnwu.magisk",
         "io.github.vvb2060.magisk",
@@ -74,18 +78,21 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
 
         tvStatsTitle = findViewById(R.id.tvStatsTitle)
-        tvStatsSub = findViewById(R.id.tvStatsSub)
+        tvBatteryInfo = findViewById(R.id.tvBatteryInfo)
         btnRestrictAll = findViewById(R.id.btnRestrictAll)
         btnRestoreAll = findViewById(R.id.btnRestoreAll)
         btnRefresh = findViewById(R.id.btnRefresh)
         btnSettings = findViewById(R.id.btnSettings)
+        btnDeepDoze = findViewById(R.id.btnDeepDoze)
+        btnSystemSaver = findViewById(R.id.btnSystemSaver)
+        btnTrimMemory = findViewById(R.id.btnTrimMemory)
         etSearch = findViewById(R.id.etSearch)
         tabFilter = findViewById(R.id.tabFilter)
         rvApps = findViewById(R.id.rvApps)
 
         adapter = AppsAdapter(
             items = filteredApps,
-            onAppClick = { app -> openTargetApp(app.packageName) },
+            onAppClick = { app -> showAppActionDialog(app) },
             onToggleRestrict = { app, restrict -> toggleSingleApp(app, restrict) }
         )
 
@@ -96,6 +103,10 @@ class MainActivity : AppCompatActivity() {
         btnRestrictAll.setOnClickListener { batchRestrict(true) }
         btnRestoreAll.setOnClickListener { batchRestrict(false) }
         btnSettings.setOnClickListener { showPowerSettingsDialog() }
+
+        btnDeepDoze.setOnClickListener { activateDeepDoze() }
+        btnSystemSaver.setOnClickListener { toggleSystemBatterySaver() }
+        btnTrimMemory.setOnClickListener { trimBackgroundMemory() }
 
         etSearch.addTextChangedListener(object : TextWatcher {
             override fun afterTextChanged(s: Editable?) {
@@ -122,11 +133,20 @@ class MainActivity : AppCompatActivity() {
     private fun isStrictMode(): Boolean = getPrefs().getBoolean("strict_mode", true)
     private fun isForceStopEnabled(): Boolean = getPrefs().getBoolean("force_stop", false)
     private fun isShowSystemEnabled(): Boolean = getPrefs().getBoolean("show_system", false)
-    private fun isOpenLaunchMode(): Boolean = getPrefs().getBoolean("open_app_directly", false)
+
+    private fun readBatteryTelemetry(): String {
+        val intent = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+        val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
+        val tempTenths = intent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) ?: 0
+        val pct = if (level >= 0 && scale > 0) (level * 100) / scale else 0
+        val tempC = tempTenths / 10.0
+        val rootBadge = if (hasRoot) "Root: OK" else "Root: НЕТ"
+        return "Заряд: $pct% • Темп: ${tempC}°C • $rootBadge"
+    }
 
     private fun loadAppsState() {
         tvStatsTitle.text = "Сканирование..."
-        tvStatsSub.text = "Запрос прав суперпользователя..."
         setButtonsEnabled(false)
 
         thread {
@@ -170,7 +190,7 @@ class MainActivity : AppCompatActivity() {
                 setButtonsEnabled(true)
 
                 if (!hasRoot) {
-                    Toast.makeText(this, "Root не получен! Выдайте права в Magisk.", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this, "Выдайте права Root в Magisk!", Toast.LENGTH_LONG).show()
                 }
             }
         }
@@ -178,7 +198,6 @@ class MainActivity : AppCompatActivity() {
 
     private fun fetchRestrictedPackages(): Set<String> {
         val result = mutableSetOf<String>()
-        // Надёжное чтение через dumpsys appops для всех приложений
         val out = runRootScript("cmd appops query-op --user 0 RUN_ANY_IN_BACKGROUND ignore 2>/dev/null || dumpsys appops | grep -B 2 'RUN_ANY_IN_BACKGROUND: ignore' | grep 'Package ' | awk '{print \$2}' | tr -d ':'")
         out.lines().forEach { line ->
             val pkg = line.trim()
@@ -211,16 +230,13 @@ class MainActivity : AppCompatActivity() {
     private fun updateStatsHeader() {
         val total = allApps.size
         val restricted = allApps.count { it.isRestricted }
-        val active = total - restricted
         tvStatsTitle.text = "Ограничено: $restricted из $total"
-        val rootText = if (hasRoot) "Root: OK" else "Root: НЕТ"
-        val modeText = if (isStrictMode()) "Жёсткий" else "Мягкий"
-        tvStatsSub.text = "Неограничено: $active • $rootText • Режим: $modeText"
+        tvBatteryInfo.text = readBatteryTelemetry()
     }
 
     private fun toggleSingleApp(app: AppItem, restrict: Boolean) {
         if (!hasRoot) {
-            Toast.makeText(this, "Нет прав Root (проверьте Magisk)", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Нет доступа Root", Toast.LENGTH_SHORT).show()
             adapter.notifyDataSetChanged()
             return
         }
@@ -239,7 +255,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun batchRestrict(restrict: Boolean) {
         if (!hasRoot) {
-            Toast.makeText(this, "Нет прав Root (проверьте Magisk)", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Нет доступа Root", Toast.LENGTH_SHORT).show()
             return
         }
 
@@ -266,7 +282,7 @@ class MainActivity : AppCompatActivity() {
                 setButtonsEnabled(true)
                 updateStatsHeader()
                 applyFilters()
-                Toast.makeText(this, "Готово! Обработано: $count", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Готово! Изменено: $count", Toast.LENGTH_SHORT).show()
             }
         }
     }
@@ -292,27 +308,75 @@ class MainActivity : AppCompatActivity() {
         return cmds.joinToString("; ")
     }
 
-    // Переход на ограничиваемое приложение или в его системные настройки
-    private fun openTargetApp(pkg: String) {
-        try {
-            if (isOpenLaunchMode()) {
-                val launchIntent = packageManager.getLaunchIntentForPackage(pkg)
-                if (launchIntent != null) {
-                    startActivity(launchIntent)
-                    return
-                }
+    private fun activateDeepDoze() {
+        if (!hasRoot) return
+        thread {
+            runRootScript("dumpsys deviceidle enable all; dumpsys deviceidle force-idle")
+            runOnUiThread {
+                Toast.makeText(this, "Deep Doze активирован: фоновые процессы заморожены", Toast.LENGTH_SHORT).show()
             }
-            val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                data = Uri.fromParts("package", pkg, null)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            startActivity(intent)
-        } catch (_: Exception) {
-            Toast.makeText(this, "Не удалось открыть $pkg", Toast.LENGTH_SHORT).show()
         }
     }
 
-    // Настройки энергосбережения
+    private fun toggleSystemBatterySaver() {
+        if (!hasRoot) return
+        thread {
+            val current = runRootScript("settings get global low_power").trim()
+            val next = if (current == "1") "0" else "1"
+            runRootScript("settings put global low_power $next")
+            runOnUiThread {
+                val msg = if (next == "1") "Системная экономия батареи ВКЛЮЧЕНА" else "Системная экономия батареи ВЫКЛЮЧЕНА"
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun trimBackgroundMemory() {
+        if (!hasRoot) return
+        thread {
+            runRootScript("am kill-all; sync; echo 3 > /proc/sys/vm/drop_caches")
+            runOnUiThread {
+                Toast.makeText(this, "Фоновые процессы и кэш памяти очищены", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun showAppActionDialog(app: AppItem) {
+        val options = arrayOf(
+            "Открыть настройки приложения (Батарея / О приложении)",
+            "Запустить само приложение",
+            if (app.isRestricted) "Снять ограничение фона" else "Ограничить работу в фоне"
+        )
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle(app.name)
+            .setItems(options) { _, which ->
+                when (which) {
+                    0 -> {
+                        try {
+                            val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                data = Uri.fromParts("package", app.packageName, null)
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            startActivity(intent)
+                        } catch (_: Exception) {
+                            Toast.makeText(this, "Не удалось открыть настройки", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                    1 -> {
+                        val launchIntent = packageManager.getLaunchIntentForPackage(app.packageName)
+                        if (launchIntent != null) {
+                            startActivity(launchIntent)
+                        } else {
+                            Toast.makeText(this, "У этого пакета нет экрана запуска", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                    2 -> toggleSingleApp(app, !app.isRestricted)
+                }
+            }
+            .show()
+    }
+
     private fun showPowerSettingsDialog() {
         val prefs = getPrefs()
         val container = LinearLayout(this).apply {
@@ -321,7 +385,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val tvMode = TextView(this).apply {
-            text = "Режим ограничения фоновой работы:"
+            text = "Глубина ограничения приложений:"
             textSize = 15f
             setPadding(0, 0, 0, 8)
         }
@@ -342,25 +406,19 @@ class MainActivity : AppCompatActivity() {
         container.addView(radioGroup)
 
         val cbForceStop = CheckBox(this).apply {
-            text = "Останавливать процесс (force-stop) при ограничении"
+            text = "Выгружать из памяти (force-stop) при ограничении"
             isChecked = isForceStopEnabled()
         }
         container.addView(cbForceStop)
 
         val cbShowSystem = CheckBox(this).apply {
-            text = "Показывать системные приложения в списке"
+            text = "Показывать системные пакеты в списке"
             isChecked = isShowSystemEnabled()
         }
         container.addView(cbShowSystem)
 
-        val cbDirectLaunch = CheckBox(this).apply {
-            text = "По клику запускать само приложение (иначе — экран «О приложении»)"
-            isChecked = isOpenLaunchMode()
-        }
-        container.addView(cbDirectLaunch)
-
         val btnSystemBattery = MaterialButton(this).apply {
-            text = "Системные настройки батареи"
+            text = "Открыть системное меню батареи"
             setOnClickListener {
                 try {
                     startActivity(Intent(Settings.ACTION_BATTERY_SAVER_SETTINGS))
@@ -378,7 +436,6 @@ class MainActivity : AppCompatActivity() {
                     .putBoolean("strict_mode", rbStrict.isChecked)
                     .putBoolean("force_stop", cbForceStop.isChecked)
                     .putBoolean("show_system", cbShowSystem.isChecked)
-                    .putBoolean("open_app_directly", cbDirectLaunch.isChecked)
                     .apply()
 
                 updateStatsHeader()
@@ -396,7 +453,6 @@ class MainActivity : AppCompatActivity() {
         btnRefresh.isEnabled = enabled
     }
 
-    // Единое безопасное выполнение команд в одной root-сессии без падений
     private fun runRootScript(script: String): String {
         return try {
             val process = Runtime.getRuntime().exec("su")
