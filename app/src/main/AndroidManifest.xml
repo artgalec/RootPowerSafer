@@ -11,7 +11,7 @@
         android:theme="@style/Theme.Material3.DayNight.NoActionBar">
 
         <activity
-            android:name=".MainActivity"
+            android:name="com.artgalec.powersaver.MainActivity"
             android:exported="true"
             android:launchMode="singleTop">
             <intent-filter>
